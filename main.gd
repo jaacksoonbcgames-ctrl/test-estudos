@@ -15,6 +15,10 @@ const STORAGE_PAGE_SIZE := 4
 const BASE_STAMINA := 1.0
 const ACTIVE_STAMINA_DRAIN := BASE_STAMINA / 60.0
 const REST_STAMINA_RECOVERY := BASE_STAMINA / 120.0
+const MAX_PIERCE := 99
+const MIN_FUSE := 0.4
+const RESUME_STAMINA := BASE_STAMINA
+const STARTER_BOMBER := 10
 const REST_SWAP_THRESHOLD := 0.0
 const RESERVE_ENTRY_MIN := BASE_STAMINA
 const PACK_1_PRICE := 50
@@ -94,7 +98,7 @@ var ui_roster_filters: Array[Button] = []
 var ui_roster_page_label: Label
 var ui_roster_prev: Button
 var ui_roster_next: Button
-var ui_card_details_dialog: AcceptDialog
+var ui_card_preview_window: Window
 var storage_page := 0
 var ui_active_lane: GridContainer
 var ui_reserve_lane: GridContainer
@@ -119,9 +123,9 @@ func _ready() -> void:
 	randomize()
 	inventory.resize(BOMBERS.size())
 	inventory.fill(0)
-	cards.append(_create_card_instance(10, randi_range(0, SKILLS.size() - 1)))
+	cards.append(_create_card_instance(STARTER_BOMBER, randi_range(0, SKILLS.size() - 1)))
 	team.append(0)
-	inventory[10] = 1
+	inventory[STARTER_BOMBER] = 1
 	for bomber in BOMBERS:
 		var frames: Array[Texture2D] = []
 		for frame in range(8):
@@ -133,32 +137,50 @@ func _ready() -> void:
 
 func _create_card_instance(character_id: int, skill_id: int) -> Dictionary:
 	var base: Dictionary = BOMBERS[character_id]
-	var speed_stat := clampi(int(round((0.42 - float(base.speed)) / 0.032)), 1, 10)
-	var base_range := 1
-	if int(base.rarity) == 4:
-		base_range = 2
-	elif int(base.rarity) >= 5:
-		base_range = 3
-	var stats := {"speed": speed_stat, "damage": int(RARITY_DAMAGE[base.rarity]), "range": base_range, "stamina": 1}
-	var card := {"character": character_id, "rarity": int(base.rarity), "skill": skill_id, "stats": stats, "bombs": 1, "pierce": 0, "chain": false, "fuse": 1.0, "coins": 1, "stamina": BASE_STAMINA, "stamina_max": BASE_STAMINA}
+	var rarity := int(base.rarity)
+	var basic_rarity := rarity <= 1
+	var speed_stat := 1 if basic_rarity else clampi(int(round((0.42 - float(base.speed)) / 0.032)), 1, 10)
+	var stats := {
+		"speed": speed_stat,
+		"damage": 1 if basic_rarity else int(RARITY_DAMAGE[rarity]),
+		"range": 1 if basic_rarity else clampi(int(base.range), 1, 10),
+		"stamina": 1
+	}
+	var card := {
+		"character": character_id,
+		"rarity": rarity,
+		"skill": skill_id,
+		"stats": stats,
+		"bombs": 1 if basic_rarity else maxi(1, int(base.bombs)),
+		"pierce": 0 if basic_rarity else int(base.pierce),
+		"chain": false if basic_rarity else bool(base.chain),
+		"fuse": 1.0 if basic_rarity else float(base.fuse),
+		"coins": 1 if basic_rarity else int(base.coins),
+		"stamina": BASE_STAMINA,
+		"stamina_max": BASE_STAMINA,
+		"resting": false
+	}
 	var skill: Dictionary = SKILLS[skill_id]
+	var amount := int(skill.amount)
 	match str(skill.effect):
 		"speed":
-			stats.speed = clampi(int(stats.speed) + int(skill.amount), 1, 10)
+			stats.speed = clampi(int(stats.speed) + amount, 1, 10)
 		"bombs":
-			card.bombs = 1 + int(skill.amount)
+			card.bombs = int(card.bombs) + amount
 		"range":
-			stats.range = clampi(int(stats.range) + int(skill.amount), 1, 10)
+			stats.range = clampi(int(stats.range) + amount, 1, 10)
 		"damage":
-			stats.damage = clampi(int(stats.damage) + int(skill.amount), 1, 10)
+			stats.damage = clampi(int(stats.damage) + amount, 1, 10)
 		"pierce":
-			card.pierce = int(skill.amount)
+			card.pierce = int(card.pierce) + amount
 		"chain":
 			card.chain = true
 		"fuse":
-			card.fuse = 0.65
+			card.fuse = float(card.fuse) * 0.65
 		"coins":
-			card.coins = 2
+			card.coins = int(card.coins) + amount
+	card.pierce = mini(int(card.pierce), MAX_PIERCE)
+	card.fuse = clampf(float(card.fuse), MIN_FUSE, 1.0)
 	card.skill_name = str(skill.name)
 	card.skill_description = str(skill.description)
 	return card
@@ -189,7 +211,7 @@ func new_game() -> void:
 			elif not _near_spawn(Vector2i(x, y)) and ((x * 17 + y * 31) % 5 < 2):
 				value = CRATE
 			row.append(value)
-			var box_hp := BASE_CRATE_HP + int(stages_cleared / 2)
+			var box_hp := BASE_CRATE_HP + floori(stages_cleared / 2.0)
 			hp_row.append(box_hp if value == CRATE else 0)
 			max_hp_row.append(box_hp if value == CRATE else 0)
 		board.append(row)
@@ -231,7 +253,7 @@ func _process(delta: float) -> void:
 	run_time += delta
 	_update_stamina(delta)
 	for i in range(units.size()):
-		if float(cards[units[i].card].stamina) <= 0.0:
+		if _is_resting(units[i].card):
 			continue
 		units[i].move_clock -= delta
 		units[i].bomb_clock -= delta
@@ -247,19 +269,32 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
+func _is_resting(card_index: int) -> bool:
+	return bool(cards[card_index].get("resting", false))
+
+
 func _update_stamina(delta: float) -> void:
 	for card_index in team:
-		if float(cards[card_index].stamina) > REST_SWAP_THRESHOLD:
-			cards[card_index].stamina = maxf(0.0, float(cards[card_index].stamina) - delta * ACTIVE_STAMINA_DRAIN)
-		elif reserve_team.is_empty():
-			cards[card_index].stamina = minf(BASE_STAMINA, float(cards[card_index].stamina) + delta * REST_STAMINA_RECOVERY)
+		var card: Dictionary = cards[card_index]
+		var energy := float(card.stamina)
+		var stamina_stat := clampi(int(card.stats.get("stamina", 1)), 1, 10)
+		var active_drain := ACTIVE_STAMINA_DRAIN / float(stamina_stat)
+		if _is_resting(card_index):
+			energy = minf(float(card.stamina_max), energy + delta * REST_STAMINA_RECOVERY)
+			if energy >= RESUME_STAMINA:
+				card.resting = false
+		else:
+			energy = maxf(0.0, energy - delta * active_drain)
+			if energy <= 0.0:
+				card.resting = true
+		card.stamina = energy
 	for card_index in reserve_team:
-		cards[card_index].stamina = minf(BASE_STAMINA, float(cards[card_index].stamina) + delta * REST_STAMINA_RECOVERY)
+		var reserve_card: Dictionary = cards[card_index]
+		reserve_card.stamina = minf(float(reserve_card.stamina_max), float(reserve_card.stamina) + delta * REST_STAMINA_RECOVERY)
+		reserve_card.resting = false
 	for i in range(units.size()):
-		if float(cards[units[i].card].stamina) <= REST_SWAP_THRESHOLD and not reserve_team.is_empty():
+		if _is_resting(units[i].card) and not reserve_team.is_empty():
 			_swap_tired_bomber(i)
-		elif float(cards[units[i].card].stamina) <= 0.0 and reserve_team.is_empty():
-			continue
 
 
 func _swap_tired_bomber(unit_index: int) -> void:
@@ -274,6 +309,7 @@ func _swap_tired_bomber(unit_index: int) -> void:
 		return
 	var tired_card: int = team[unit_index]
 	var replacement: int = reserve_team[replacement_position]
+	cards[tired_card].resting = false
 	reserve_team.remove_at(replacement_position)
 	reserve_team.append(tired_card)
 	team[unit_index] = replacement
@@ -471,10 +507,6 @@ func _crate_count() -> int:
 func _build_shop_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
-	ui_card_details_dialog = AcceptDialog.new()
-	ui_card_details_dialog.title = "DETALHES DO BOMBER"
-	ui_card_details_dialog.ok_button_text = "FECHAR"
-	add_child(ui_card_details_dialog)
 	ui_shop_shade = ColorRect.new()
 	ui_shop_shade.color = Color(0.02, 0.04, 0.08, 0.76)
 	ui_shop_shade.size = Vector2(960, 540)
@@ -1003,13 +1035,26 @@ func _make_roster_card(card_index: int) -> Control:
 	card_style.shadow_color = Color(rarity_color.r, rarity_color.g, rarity_color.b, 0.2)
 	card_style.shadow_size = 3
 	panel.add_theme_stylebox_override("panel", card_style)
+	var card_surface := Control.new()
+	panel.add_child(card_surface)
+	var card_click := Button.new()
+	card_click.flat = true
+	card_click.focus_mode = Control.FOCUS_NONE
+	card_click.tooltip_text = "Clique na carta para ampliar"
+	card_click.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	card_click.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	card_click.add_theme_stylebox_override("hover", StyleBoxEmpty.new())
+	card_click.add_theme_stylebox_override("pressed", StyleBoxEmpty.new())
+	card_click.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
+	card_click.pressed.connect(_show_card_details.bind(card_index))
+	card_surface.add_child(card_click)
 	var margin := MarginContainer.new()
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	margin.add_theme_constant_override("margin_left", 18)
 	margin.add_theme_constant_override("margin_right", 18)
 	margin.add_theme_constant_override("margin_top", 20)
 	margin.add_theme_constant_override("margin_bottom", 21)
-	panel.add_child(margin)
+	card_surface.add_child(margin)
 	var layout := VBoxContainer.new()
 	layout.add_theme_constant_override("separation", 2)
 	margin.add_child(layout)
@@ -1045,7 +1090,7 @@ func _make_roster_card(card_index: int) -> Control:
 		status_label.text = "◌ RESERVA"
 		status_label.add_theme_color_override("font_color", Color("#ffc66e"))
 	else:
-		status_label.text = "◆ COLEÇÃO"
+		status_label.text = "◆ COLEÇÃO  ·  CLIQUE P/ VER"
 		status_label.add_theme_color_override("font_color", Color("#9cb1c8"))
 	layout.add_child(status_label)
 	var art_frame := PanelContainer.new()
@@ -1107,7 +1152,8 @@ func _make_roster_card(card_index: int) -> Control:
 	_add_card_stat(layout, "DANO", float(card.stats.damage), 10.0, "%.0f/10" % card.stats.damage, rarity_color)
 	_add_card_stat(layout, "ALCANCE", float(card.stats.range), 10.0, "%.0f/10" % card.stats.range, rarity_color)
 	_add_card_stat(layout, "BOMBAS", float(card.bombs), 3.0, "%d/3" % int(card.bombs), rarity_color)
-	var stamina_row := _add_card_stat(layout, "STAMINA", float(card.stamina), BASE_STAMINA, "%.2f/1" % float(card.stamina), Color("#68eab1"))
+	_add_card_stat(layout, "STAMINA", float(card.stats.stamina), 10.0, "%d/10" % int(card.stats.stamina), Color("#68eab1"))
+	var stamina_row := _add_card_stat(layout, "ENERGIA", float(card.stamina), BASE_STAMINA, "%.2f/1" % float(card.stamina), Color("#68eab1"))
 	ui_roster_energy[card_index] = {"bar": stamina_row}
 	var actions := HBoxContainer.new()
 	actions.add_theme_constant_override("separation", 3)
@@ -1128,18 +1174,111 @@ func _make_roster_card(card_index: int) -> Control:
 	reserve_button.add_theme_stylebox_override("normal", _cyber_button_style(Color("#362b1b"), Color("#ffc66e")))
 	reserve_button.pressed.connect(_assign_card.bind(card_index, false))
 	actions.add_child(reserve_button)
+	_set_card_content_click_through(margin)
 	return panel
 
 
+func _set_card_content_click_through(control: Control) -> void:
+	if control is Button:
+		return
+	control.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	for child in control.get_children():
+		if child is Control:
+			_set_card_content_click_through(child)
+
+
 func _show_card_details(card_index: int) -> void:
-	if ui_card_details_dialog == null or card_index < 0 or card_index >= cards.size():
+	if card_index < 0 or card_index >= cards.size():
 		return
 	var card: Dictionary = cards[card_index]
 	var bomber: Dictionary = BOMBERS[card.character]
 	var placement := "BATALHANDO" if team.has(card_index) else ("RESERVA" if reserve_team.has(card_index) else "COLEÇÃO")
-	ui_card_details_dialog.title = "%s  ·  %s" % [str(bomber.name).to_upper(), RARITIES[card.rarity].to_upper()]
-	ui_card_details_dialog.dialog_text = "%s\n%s\n\nHABILIDADE: %s\n%s\n\nVELOCIDADE: %d/10\nDANO: %d/10\nALCANCE: %d/10\nBOMBAS: %d\nSTAMINA: %.2f/1\n\nSTATUS: %s" % [str(bomber.name), _rarity_stars(int(card.rarity)), str(card.skill_name), str(card.skill_description), int(card.stats.speed), int(card.stats.damage), int(card.stats.range), int(card.bombs), float(card.stamina), placement]
-	ui_card_details_dialog.popup_centered(Vector2i(360, 330))
+	if ui_card_preview_window != null and is_instance_valid(ui_card_preview_window):
+		ui_card_preview_window.queue_free()
+	var preview_window := Window.new()
+	ui_card_preview_window = preview_window
+	preview_window.title = "%s  ·  %s" % [str(bomber.name).to_upper(), RARITIES[card.rarity].to_upper()]
+	preview_window.size = Vector2i(400, 560)
+	preview_window.min_size = Vector2i(400, 560)
+	preview_window.unresizable = true
+	add_child(preview_window)
+	preview_window.close_requested.connect(func() -> void: preview_window.queue_free())
+	var preview := PanelContainer.new()
+	preview.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var preview_style := StyleBoxFlat.new()
+	preview_style.bg_color = Color("#091522").lerp(Color(RARITY_COLORS[card.rarity]), 0.18)
+	preview_style.border_color = Color(RARITY_COLORS[card.rarity])
+	preview_style.set_border_width_all(3)
+	preview_style.set_corner_radius_all(10)
+	preview_style.shadow_color = Color(Color(RARITY_COLORS[card.rarity]).r, Color(RARITY_COLORS[card.rarity]).g, Color(RARITY_COLORS[card.rarity]).b, 0.3)
+	preview_style.shadow_size = 7
+	preview.add_theme_stylebox_override("panel", preview_style)
+	preview_window.add_child(preview)
+	var margin := MarginContainer.new()
+	margin.add_theme_constant_override("margin_left", 22)
+	margin.add_theme_constant_override("margin_right", 22)
+	margin.add_theme_constant_override("margin_top", 20)
+	margin.add_theme_constant_override("margin_bottom", 20)
+	preview.add_child(margin)
+	var layout := VBoxContainer.new()
+	layout.add_theme_constant_override("separation", 5)
+	margin.add_child(layout)
+	var status := Label.new()
+	status.text = "%s  ·  CARTA #%03d" % [placement, card_index + 1]
+	status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	status.add_theme_color_override("font_color", Color("#a9c3d8"))
+	status.add_theme_font_size_override("font_size", 10)
+	layout.add_child(status)
+	var art := PanelContainer.new()
+	art.custom_minimum_size = Vector2(0, 175)
+	var art_style := StyleBoxFlat.new()
+	art_style.bg_color = Color("#07101c").lerp(Color(RARITY_COLORS[card.rarity]), 0.28)
+	art_style.border_color = Color(RARITY_COLORS[card.rarity])
+	art_style.set_border_width_all(2)
+	art_style.set_corner_radius_all(6)
+	art.add_theme_stylebox_override("panel", art_style)
+	layout.add_child(art)
+	var art_center := CenterContainer.new()
+	art.add_child(art_center)
+	var portrait := TextureRect.new()
+	portrait.texture = sprite_frames[card.character][0]
+	portrait.custom_minimum_size = Vector2(135, 160)
+	portrait.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	portrait.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	art_center.add_child(portrait)
+	var name_label := Label.new()
+	name_label.text = str(bomber.name).to_upper()
+	name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	name_label.add_theme_color_override("font_color", Color("#ffffff"))
+	name_label.add_theme_font_size_override("font_size", 16)
+	layout.add_child(name_label)
+	var rarity_label := Label.new()
+	rarity_label.text = "%s   %s" % [RARITIES[card.rarity].to_upper(), _rarity_stars(int(card.rarity))]
+	rarity_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	rarity_label.add_theme_color_override("font_color", Color(RARITY_COLORS[card.rarity]))
+	rarity_label.add_theme_font_size_override("font_size", 12)
+	layout.add_child(rarity_label)
+	var skill_label := Label.new()
+	skill_label.text = "✦ %s\n%s" % [str(card.skill_name).to_upper(), str(card.skill_description)]
+	skill_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	skill_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	skill_label.add_theme_color_override("font_color", Color("#d9e8f4"))
+	skill_label.add_theme_font_size_override("font_size", 10)
+	layout.add_child(skill_label)
+	var rarity_color := Color(RARITY_COLORS[card.rarity])
+	_add_card_stat(layout, "VELOCIDADE", float(card.stats.speed), 10.0, "%d/10" % int(card.stats.speed), rarity_color)
+	_add_card_stat(layout, "DANO", float(card.stats.damage), 10.0, "%d/10" % int(card.stats.damage), rarity_color)
+	_add_card_stat(layout, "ALCANCE", float(card.stats.range), 10.0, "%d/10" % int(card.stats.range), rarity_color)
+	_add_card_stat(layout, "BOMBAS", float(card.bombs), 3.0, "%d/3" % int(card.bombs), rarity_color)
+	_add_card_stat(layout, "STAMINA", float(card.stats.stamina), 10.0, "%d/10" % int(card.stats.stamina), Color("#68eab1"))
+	_add_card_stat(layout, "ENERGIA", float(card.stamina), BASE_STAMINA, "%.2f/1" % float(card.stamina), Color("#68eab1"))
+	var close_button := Button.new()
+	close_button.text = "FECHAR CARTA"
+	close_button.custom_minimum_size.y = 30
+	close_button.add_theme_stylebox_override("normal", _cyber_button_style(Color("#13243b"), rarity_color))
+	close_button.pressed.connect(func() -> void: preview_window.hide())
+	layout.add_child(close_button)
+	preview_window.popup_centered(Vector2i(400, 560))
 
 
 func _add_card_stat(parent: VBoxContainer, label_text: String, amount: float, maximum: float, value_text: String, accent: Color) -> ProgressBar:
